@@ -2,6 +2,11 @@
 
 All notable changes to SanctuaryCraft are documented in this file.
 
+## [Unreleased]
+
+### Changed
+- Deepened `HELP.md` into a 10-section operator manual with full CLI reference, MCP probe guide, trade-dress guide, troubleshooting matrix, and FAQ.
+
 ## [0.1.0-alpha.1] - 2026-11-27
 
 ### Added
