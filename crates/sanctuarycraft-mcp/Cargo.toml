@@ -1,0 +1,21 @@
+[package]
+name = "sanctuarycraft-mcp"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "sanctuarycraft-mcp"
+path = "src/main.rs"
+
+[dependencies]
+sanctuarycraft-core = { path = "../sanctuarycraft-core" }
+serde.workspace = true
+serde_json.workspace = true
+clap.workspace = true
+chrono.workspace = true
