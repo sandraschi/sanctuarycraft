@@ -402,6 +402,49 @@ mod tests {
     }
 
     #[test]
+    fn hygiene_sweep_redacts_expired_and_duplicate_memories_preserving_audit() {
+        let mut s = mem_store();
+        let _ = s.store_memory(StoreMemoryInput {
+            tier: PrivacyTier::SwarmShared,
+            scope_path: "dup/scope".to_string(),
+            content: "identical content".to_string(),
+            source_actor: "a".to_string(),
+            trust_tier: TrustTier::LocalAgent,
+            confidence: 0.8,
+            expires_at_ms: None,
+            parent_trust_tier: None,
+        });
+        let _ = s.store_memory(StoreMemoryInput {
+            tier: PrivacyTier::SwarmShared,
+            scope_path: "dup/scope".to_string(),
+            content: "identical content".to_string(),
+            source_actor: "a".to_string(),
+            trust_tier: TrustTier::LocalAgent,
+            confidence: 0.8,
+            expires_at_ms: None,
+            parent_trust_tier: None,
+        });
+        let _ = s.store_memory(StoreMemoryInput {
+            tier: PrivacyTier::SwarmShared,
+            scope_path: "exp/scope".to_string(),
+            content: "short-lived".to_string(),
+            source_actor: "a".to_string(),
+            trust_tier: TrustTier::LocalAgent,
+            confidence: 0.5,
+            expires_at_ms: Some(1_000),
+            parent_trust_tier: None,
+        });
+
+        let (expired, deduped) = s.hygiene_sweep("sleepcraft:n1", 2_000).unwrap_or((0, 0));
+        assert_eq!(expired, 1);
+        assert_eq!(deduped, 1);
+        assert_eq!(
+            s.recall(&RecallQuery::default()).unwrap_or_default().len(),
+            1
+        );
+    }
+
+    #[test]
     fn dispatch_bus_encodes_errors_without_panicking() {
         let mut s = mem_store();
         let bad = dispatch(

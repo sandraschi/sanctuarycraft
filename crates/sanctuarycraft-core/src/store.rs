@@ -574,6 +574,73 @@ impl SanctuaryStore {
         Ok(3)
     }
 
+    /// Low-level deterministic vault hygiene primitive (used standalone or by SleepCraft N1):
+    /// redacts expired TTL entries and exact-hash duplicates while preserving append-only `memory_mutations`.
+    pub fn hygiene_sweep(&mut self, actor: &str, now_ms: i64) -> SanctuaryResult<(usize, usize)> {
+        validate_ident("actor", actor)?;
+        let tx = self.conn.transaction()?;
+
+        // 1. Find expired active rows
+        let expired_ids: Vec<(String, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT memory_id, blake3_hash FROM sanctuary_memories
+                 WHERE redacted_flag = 0 AND expires_at_ms IS NOT NULL AND expires_at_ms <= ?1",
+            )?;
+            let rows = stmt.query_map(params![now_ms], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            let mut v = Vec::new();
+            for r in rows {
+                v.push(r?);
+            }
+            v
+        };
+        let expired_count = expired_ids.len();
+        for (mid, prev_hash) in expired_ids {
+            tx.execute(
+                "UPDATE sanctuary_memories SET redacted_flag = 1 WHERE memory_id = ?1",
+                params![&mid],
+            )?;
+            let mut_id = Uuid::now_v7().to_string();
+            tx.execute(
+                "INSERT INTO memory_mutations (
+                    mutation_id, memory_id, action_type, previous_hash, new_hash, actor, reason, timestamp_ms
+                 ) VALUES (?1, ?2, 'hygiene_ttl_expire', ?3, 'EXPIRED', ?4, 'TTL expired', ?5)",
+                params![&mut_id, &mid, &prev_hash, actor, now_ms],
+            )?;
+        }
+
+        // 2. Find exact-hash duplicates (keep oldest seq, redact newer duplicates)
+        let dup_ids: Vec<(String, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT m.memory_id, m.blake3_hash FROM sanctuary_memories m
+                 WHERE m.redacted_flag = 0
+                   AND m.seq > (SELECT MIN(m2.seq) FROM sanctuary_memories m2 WHERE m2.blake3_hash = m.blake3_hash AND m2.redacted_flag = 0)",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            let mut v = Vec::new();
+            for r in rows {
+                v.push(r?);
+            }
+            v
+        };
+        let dup_count = dup_ids.len();
+        for (mid, prev_hash) in dup_ids {
+            tx.execute(
+                "UPDATE sanctuary_memories SET redacted_flag = 1 WHERE memory_id = ?1",
+                params![&mid],
+            )?;
+            let mut_id = Uuid::now_v7().to_string();
+            tx.execute(
+                "INSERT INTO memory_mutations (
+                    mutation_id, memory_id, action_type, previous_hash, new_hash, actor, reason, timestamp_ms
+                 ) VALUES (?1, ?2, 'hygiene_dedup', ?3, 'DEDUPED', ?4, 'exact duplicate', ?5)",
+                params![&mut_id, &mid, &prev_hash, actor, now_ms],
+            )?;
+        }
+
+        tx.commit()?;
+        Ok((expired_count, dup_count))
+    }
+
     /// Export an atomic, single-file SQLite WAL-consistent snapshot using `VACUUM INTO`.
     pub fn backup_snapshot(&self, dest: &Path) -> SanctuaryResult<String> {
         let dest_str = dest.to_string_lossy().to_string();
