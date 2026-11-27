@@ -113,6 +113,27 @@ enum Commands {
     },
     /// Verify a stored handoff envelope by ID
     VerifyEnvelope { envelope_id: String },
+    /// Export an atomic single-file SQLite VACUUM INTO snapshot
+    Backup { dest: PathBuf },
+    /// Inspect or export bundled Agent Skills
+    Skills {
+        #[command(subcommand)]
+        action: SkillAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum SkillAction {
+    List,
+    Show {
+        name: String,
+    },
+    Export {
+        #[arg(long)]
+        to: PathBuf,
+        #[arg(long, default_value_t = false)]
+        force: bool,
+    },
 }
 
 fn main() -> ExitCode {
@@ -249,6 +270,27 @@ fn main() -> ExitCode {
             issued_at_ms: None,
         }),
         Commands::VerifyEnvelope { envelope_id } => Command::VerifyEnvelopeId { envelope_id },
+        Commands::Backup { dest } => Command::BackupSnapshot {
+            dest_path: dest.to_string_lossy().to_string(),
+        },
+        Commands::Skills { action } => match action {
+            SkillAction::List => Command::SkillRead { name: None },
+            SkillAction::Show { name } => Command::SkillRead { name: Some(name) },
+            SkillAction::Export { to, force } => {
+                match sanctuarycraft_core::skills::export_skills(&to, force) {
+                    Ok(paths) => {
+                        for p in paths {
+                            println!("{p}");
+                        }
+                        return ExitCode::SUCCESS;
+                    }
+                    Err(e) => {
+                        eprintln!("[sanctuarycraft-mcp] skills export failed: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+        },
         Commands::Mcp => return ExitCode::SUCCESS,
     };
 

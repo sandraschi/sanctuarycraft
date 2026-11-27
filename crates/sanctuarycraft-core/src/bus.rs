@@ -13,6 +13,8 @@ pub const CMD_LIST_EXPORTS: &str = "sanctuary_list_exports";
 pub const CMD_ISSUE_ENVELOPE: &str = "handoff_issue_envelope";
 pub const CMD_VERIFY_RECEIPT: &str = "handoff_verify_receipt";
 pub const CMD_SEED_DEMO: &str = "sanctuary_seed_demo";
+pub const CMD_BACKUP_SNAPSHOT: &str = "sanctuary_backup_snapshot";
+pub const CMD_SKILL_READ: &str = "sanctuary_skill_read";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "command", content = "args", rename_all = "snake_case")]
@@ -41,6 +43,12 @@ pub enum Command {
         now_ms: i64,
     },
     SeedDemo,
+    BackupSnapshot {
+        dest_path: String,
+    },
+    SkillRead {
+        name: Option<String>,
+    },
 }
 
 pub fn dispatch(store: &mut SanctuaryStore, cmd: Command) -> Value {
@@ -93,6 +101,17 @@ pub fn dispatch(store: &mut SanctuaryStore, cmd: Command) -> Value {
             .seed_demo()
             .map_err(|e| e.to_string())
             .map(|inserted| json!({ "inserted": inserted, "data_origin": "demo" })),
+        Command::BackupSnapshot { dest_path } => store
+            .backup_snapshot(std::path::Path::new(&dest_path))
+            .map_err(|e| e.to_string())
+            .map(|path| json!({ "snapshot_path": path, "method": "VACUUM INTO" })),
+        Command::SkillRead { name } => match name {
+            None => serde_json::to_value(crate::skills::list_skills()).map_err(|e| e.to_string()),
+            Some(ref n) => match crate::skills::read_skill_by_name(n) {
+                Some(body) => Ok(json!({ "name": n, "content": body })),
+                None => Err(format!("unknown skill: {n}")),
+            },
+        },
     };
 
     match result {

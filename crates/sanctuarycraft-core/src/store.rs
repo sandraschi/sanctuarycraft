@@ -574,6 +574,26 @@ impl SanctuaryStore {
         Ok(3)
     }
 
+    /// Export an atomic, single-file SQLite WAL-consistent snapshot using `VACUUM INTO`.
+    pub fn backup_snapshot(&self, dest: &Path) -> SanctuaryResult<String> {
+        let dest_str = dest.to_string_lossy().to_string();
+        if dest_str.trim().is_empty() {
+            return Err(SanctuaryError::InvalidInput(
+                "backup destination path cannot be empty".to_string(),
+            ));
+        }
+        if let Some(parent) = dest.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        if dest.exists() {
+            std::fs::remove_file(dest)?;
+        }
+        self.conn.execute("VACUUM INTO ?1", params![&dest_str])?;
+        Ok(dest_str)
+    }
+
     #[cfg(test)]
     pub(crate) fn exec_raw_for_test(&self, sql: &str) -> SanctuaryResult<usize> {
         Ok(self.conn.execute(sql, [])?)
