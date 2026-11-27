@@ -4,35 +4,55 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use eframe::egui;
-use sanctuarycraft_app::SanctuaryCraftView;
+use sanctuarycraft_app::help::{HelpState, HelpTab};
+use sanctuarycraft_app::skins::{Palette, SkinId};
+use sanctuarycraft_app::{ActiveTab, RightPaneTab, SanctuaryCraftView};
 use sanctuarycraft_core::default_db_path;
+use sanctuarycraft_core::skills;
 
 struct SanctuaryCraftApp {
     view: SanctuaryCraftView,
-    show_about: bool,
+    help: HelpState,
 }
 
 impl eframe::App for SanctuaryCraftApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        let scroll_delta = ctx.input(|i| {
-            if i.modifiers.ctrl {
+        let (scroll_delta, ctrl_k, ctrl_j, ctrl_b, f1) = ctx.input(|i| {
+            let scroll = if i.modifiers.ctrl {
                 i.smooth_scroll_delta.y
             } else {
                 0.0
-            }
+            };
+            (
+                scroll,
+                i.modifiers.ctrl && i.key_pressed(egui::Key::K),
+                i.modifiers.ctrl && i.key_pressed(egui::Key::J),
+                i.modifiers.ctrl && i.key_pressed(egui::Key::B),
+                i.key_pressed(egui::Key::F1),
+            )
         });
         if scroll_delta.abs() > f32::EPSILON {
             let step = if scroll_delta > 0.0 { 0.1 } else { -0.1 };
             self.view.zoom = (self.view.zoom + step).clamp(0.7, 2.2);
         }
-        ctx.set_pixels_per_point(self.view.zoom);
-
-        if self.view.dark_mode {
-            ctx.set_visuals(egui::Visuals::dark());
-        } else {
-            ctx.set_visuals(egui::Visuals::light());
+        if ctrl_k {
+            self.help.show_palette = !self.help.show_palette;
         }
+        if ctrl_j {
+            self.view.show_right_sidebar = !self.view.show_right_sidebar;
+            self.view.right_tab = RightPaneTab::AiChat;
+        }
+        if ctrl_b {
+            self.view.show_tab_bar = !self.view.show_tab_bar;
+        }
+        if f1 {
+            self.help.show_shortcuts = !self.help.show_shortcuts;
+        }
+
+        ctx.set_pixels_per_point(self.view.zoom);
+        Palette::apply_visuals(&ctx, self.view.skin);
+        let pal = Palette::for_skin(self.view.skin);
 
         egui::Panel::top("menu_bar").show(ui, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
@@ -41,48 +61,182 @@ impl eframe::App for SanctuaryCraftApp {
                         self.view.seed_demo();
                         ui.close();
                     }
+                    if ui.button("Export Atomic WAL Snapshot...").clicked() {
+                        self.view.export_atomic_snapshot();
+                        ui.close();
+                    }
                     ui.separator();
                     if ui.button("Quit").clicked() {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                 });
-                ui.menu_button("View", |ui| {
-                    let lbl = if self.view.dark_mode {
-                        "Switch to Light Mode"
-                    } else {
-                        "Switch to Dark Mode"
-                    };
-                    if ui.button(lbl).clicked() {
-                        self.view.dark_mode = !self.view.dark_mode;
+                ui.menu_button("Edit", |ui| {
+                    if ui.button("Preferences / LLM Settings...").clicked() {
+                        self.view.active_tab = ActiveTab::LlmSettings;
                         ui.close();
                     }
+                });
+                ui.menu_button("View", |ui| {
+                    if ui
+                        .checkbox(&mut self.view.show_left_sidebar, "Show Left Sidebar")
+                        .clicked()
+                    {
+                        ui.close();
+                    }
+                    if ui
+                        .checkbox(
+                            &mut self.view.show_right_sidebar,
+                            "Show Right Sidebar (Chat/Meta)",
+                        )
+                        .clicked()
+                    {
+                        ui.close();
+                    }
+                    if ui
+                        .checkbox(&mut self.view.show_tab_bar, "Show Tab Bar (Ctrl+B)")
+                        .clicked()
+                    {
+                        ui.close();
+                    }
+                    ui.separator();
+                    ui.menu_button("Trade-Dress Skin", |ui| {
+                        for skin in SkinId::ALL {
+                            if ui
+                                .selectable_label(self.view.skin == skin, skin.label())
+                                .clicked()
+                            {
+                                self.view.skin = skin;
+                                if !skin.is_light() {
+                                    self.view.last_dark_skin = skin;
+                                }
+                                ui.close();
+                            }
+                        }
+                    });
                     if ui.button("Reset Zoom (100%)").clicked() {
                         self.view.zoom = 1.0;
                         ui.close();
                     }
                 });
+                ui.menu_button("Commands", |ui| {
+                    if ui.button("Refresh Vault").clicked() {
+                        self.view.refresh();
+                        ui.close();
+                    }
+                });
+                ui.menu_button("Window", |ui| {
+                    for (tab, label) in ActiveTab::ALL {
+                        if ui
+                            .selectable_label(self.view.active_tab == tab, label)
+                            .clicked()
+                        {
+                            self.view.active_tab = tab;
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                    if ui.button("AI Chat Dock (Ctrl+J)").clicked() {
+                        self.view.show_right_sidebar = true;
+                        self.view.right_tab = RightPaneTab::AiChat;
+                        ui.close();
+                    }
+                    if ui.button("Reset Panel Layout").clicked() {
+                        self.view.show_left_sidebar = true;
+                        self.view.show_right_sidebar = true;
+                        self.view.show_tab_bar = true;
+                        ui.close();
+                    }
+                });
                 ui.menu_button("Help", |ui| {
+                    if ui.button("Command Palette... (Ctrl+K)").clicked() {
+                        self.help.show_palette = true;
+                        ui.close();
+                    }
+                    if ui.button("Keyboard Shortcuts... (F1)").clicked() {
+                        self.help.show_shortcuts = true;
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("Getting Started...").clicked() {
+                        self.help.open_tab(HelpTab::GetStarted);
+                        ui.close();
+                    }
+                    if ui.button("Usage (GUI, CLI & MCP)...").clicked() {
+                        self.help.open_tab(HelpTab::Usage);
+                        ui.close();
+                    }
+                    if ui.button("Tips & Tricks...").clicked() {
+                        self.help.open_tab(HelpTab::Tips);
+                        ui.close();
+                    }
+                    if ui.button("Common Pitfalls & Safety...").clicked() {
+                        self.help.open_tab(HelpTab::Safety);
+                        ui.close();
+                    }
+                    if ui.button("Planned Extensions...").clicked() {
+                        self.help.open_tab(HelpTab::Planned);
+                        ui.close();
+                    }
+                    if ui.button("Bundled Skills...").clicked() {
+                        self.help.open_tab(HelpTab::Skills);
+                        ui.close();
+                    }
+                    if ui.button("Project Files & Docs...").clicked() {
+                        self.help.open_tab(HelpTab::Docs);
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("Licenses & Notices...").clicked() {
+                        self.help.open_tab(HelpTab::Licenses);
+                        ui.close();
+                    }
                     if ui.button("About SanctuaryCraft").clicked() {
-                        self.show_about = true;
+                        self.help.show_about = true;
                         ui.close();
                     }
                 });
             });
         });
 
+        if self.view.show_left_sidebar {
+            egui::Panel::left("left_sidebar")
+                .resizable(true)
+                .default_size(195.0)
+                .show(ui, |ui| {
+                    self.view.show_left_sidebar(ui);
+                });
+        }
+        if self.view.show_right_sidebar {
+            egui::Panel::right("right_sidebar")
+                .resizable(true)
+                .default_size(310.0)
+                .show(ui, |ui| {
+                    self.view.show_right_sidebar(ui);
+                });
+        }
+
         egui::CentralPanel::default().show(ui, |ui| {
             self.view.show(ui);
         });
 
-        if self.show_about {
-            egui::Window::new("About SanctuaryCraft")
-                .open(&mut self.show_about)
-                .collapsible(false)
-                .show(&ctx, |ui| {
-                    ui.label(format!("SanctuaryCraft v{}", env!("CARGO_PKG_VERSION")));
-                    ui.label("Governed local-first memory sanctuary & handoff vault.");
-                    ui.label("License: MIT OR Apache-2.0");
-                });
+        let skills_text = skills::combined_skills_prompt();
+        if let Some(cmd) = self.help.render_modals(
+            &ctx,
+            pal,
+            "SanctuaryCraft",
+            env!("CARGO_PKG_VERSION"),
+            &skills_text,
+        ) {
+            match cmd {
+                "seed_demo" => self.view.seed_demo(),
+                "backup_snapshot" => self.view.export_atomic_snapshot(),
+                "toggle_left" => self.view.show_left_sidebar = !self.view.show_left_sidebar,
+                "toggle_right" => self.view.show_right_sidebar = !self.view.show_right_sidebar,
+                "toggle_tabs" => self.view.show_tab_bar = !self.view.show_tab_bar,
+                "cycle_skin" => self.view.cycle_skin(),
+                "open_llm" => self.view.active_tab = ActiveTab::LlmSettings,
+                _ => {}
+            }
         }
     }
 }
@@ -137,7 +291,7 @@ fn main() -> ExitCode {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1160.0, 720.0])
+            .with_inner_size([1360.0, 820.0])
             .with_title("SanctuaryCraft - Governed Memory Sanctuary"),
         ..Default::default()
     };
@@ -148,7 +302,7 @@ fn main() -> ExitCode {
         Box::new(|_cc| {
             Ok(Box::new(SanctuaryCraftApp {
                 view,
-                show_about: false,
+                help: HelpState::default(),
             }))
         }),
     ) {

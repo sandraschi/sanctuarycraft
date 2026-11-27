@@ -1,15 +1,23 @@
 #![forbid(unsafe_code)]
 
+pub mod help;
+pub mod llm;
+pub mod skins;
+
 use std::path::PathBuf;
 
-use egui::{Color32, RichText, ScrollArea, Ui};
+use egui::{RichText, ScrollArea, Ui};
 
 use sanctuarycraft_core::bus::{Command, dispatch};
 use sanctuarycraft_core::envelope::HandoffEnvelope;
 use sanctuarycraft_core::model::{
     ExportStagingRecord, ExportStatus, MemoryRecord, MutationRecord, PrivacyTier, RecallQuery,
 };
+use sanctuarycraft_core::skills;
 use sanctuarycraft_core::store::SanctuaryStore;
+
+use crate::llm::{ChatSession, LlmProvider};
+use crate::skins::{Palette, SkinId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveTab {
@@ -17,40 +25,23 @@ pub enum ActiveTab {
     EgressQueue,
     Envelopes,
     Mutations,
+    LlmSettings,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct Palette {
-    pub text_primary: Color32,
-    pub text_muted: Color32,
-    pub accent: Color32,
-    pub danger: Color32,
-    pub warn: Color32,
-    pub ok: Color32,
+impl ActiveTab {
+    pub const ALL: [(Self, &'static str); 5] = [
+        (Self::Vault, "Sanctuary Vault"),
+        (Self::EgressQueue, "Egress Diff Queue"),
+        (Self::Envelopes, "Handoff Envelopes"),
+        (Self::Mutations, "Mutation Ledger"),
+        (Self::LlmSettings, "LLM & Settings"),
+    ];
 }
 
-impl Palette {
-    pub fn for_theme(dark: bool) -> Self {
-        if dark {
-            Self {
-                text_primary: Color32::from_rgb(235, 240, 248),
-                text_muted: Color32::from_rgb(165, 178, 198),
-                accent: Color32::from_rgb(96, 165, 250),
-                danger: Color32::from_rgb(248, 113, 113),
-                warn: Color32::from_rgb(251, 191, 36),
-                ok: Color32::from_rgb(74, 222, 128),
-            }
-        } else {
-            Self {
-                text_primary: Color32::from_rgb(17, 24, 39),
-                text_muted: Color32::from_rgb(55, 65, 81),
-                accent: Color32::from_rgb(29, 78, 216),
-                danger: Color32::from_rgb(185, 28, 28),
-                warn: Color32::from_rgb(161, 98, 7),
-                ok: Color32::from_rgb(21, 128, 61),
-            }
-        }
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RightPaneTab {
+    AiChat,
+    Metadata,
 }
 
 /// Embeddable Sanctuary Vault & Egress Diff Console widget for standalone or host Craft apps.
@@ -58,15 +49,22 @@ pub struct SanctuaryCraftView {
     store: SanctuaryStore,
     pub db_label: String,
     pub active_tab: ActiveTab,
-    pub dark_mode: bool,
+    pub right_tab: RightPaneTab,
+    pub skin: SkinId,
+    pub last_dark_skin: SkinId,
+    pub show_left_sidebar: bool,
+    pub show_right_sidebar: bool,
+    pub show_tab_bar: bool,
     pub zoom: f32,
     pub view_max_tier: PrivacyTier,
     pub include_tainted: bool,
     pub fts_query: String,
+    pub selected_memory: Option<MemoryRecord>,
     pub memories: Vec<MemoryRecord>,
     pub exports: Vec<ExportStagingRecord>,
     pub envelopes: Vec<HandoffEnvelope>,
     pub mutations: Vec<MutationRecord>,
+    pub chat: ChatSession,
     pub status_line: String,
 }
 
@@ -91,16 +89,39 @@ impl SanctuaryCraftView {
             store,
             db_label,
             active_tab: ActiveTab::Vault,
-            dark_mode: true,
+            right_tab: RightPaneTab::AiChat,
+            skin: SkinId::BattleConsole,
+            last_dark_skin: SkinId::BattleConsole,
+            show_left_sidebar: true,
+            show_right_sidebar: true,
+            show_tab_bar: true,
             zoom: 1.0,
             view_max_tier: PrivacyTier::PrivateSanctuary,
             include_tainted: true,
             fts_query: String::new(),
+            selected_memory: None,
             memories: Vec::new(),
             exports: Vec::new(),
             envelopes: Vec::new(),
             mutations: Vec::new(),
+            chat: ChatSession::new("SanctuaryCraft"),
             status_line: "Ready".to_string(),
+        }
+    }
+
+    pub fn toggle_light_dark(&mut self) {
+        if self.skin.is_light() {
+            self.skin = self.last_dark_skin;
+        } else {
+            self.last_dark_skin = self.skin;
+            self.skin = SkinId::DaylightStudio;
+        }
+    }
+
+    pub fn cycle_skin(&mut self) {
+        self.skin = self.skin.next();
+        if !self.skin.is_light() {
+            self.last_dark_skin = self.skin;
         }
     }
 
@@ -109,6 +130,15 @@ impl SanctuaryCraftView {
         let inserted = val.get("inserted").and_then(|v| v.as_u64()).unwrap_or(0);
         self.status_line = format!("Seeded {inserted} demo sanctuary memories");
         self.refresh();
+    }
+
+    pub fn export_atomic_snapshot(&mut self) {
+        let ts = chrono::Utc::now().format("%Y%m%d_%H%M%S");
+        let dest = std::env::temp_dir().join(format!("sanctuarycraft-snapshot-{ts}.db"));
+        match self.store.backup_snapshot(&dest) {
+            Ok(p) => self.status_line = format!("Atomic WAL snapshot written: {p}"),
+            Err(e) => self.status_line = format!("Snapshot failed: {e}"),
+        }
     }
 
     pub fn refresh(&mut self) {
@@ -145,51 +175,212 @@ impl SanctuaryCraftView {
         }
     }
 
-    pub fn show(&mut self, ui: &mut Ui) {
-        let pal = Palette::for_theme(self.dark_mode);
-        let pending_count = self
+    fn current_preprompt(&self) -> String {
+        let live = serde_json::json!({
+            "visible_memories": self.memories.len(),
+            "pending_exports": self.exports.iter().filter(|e| e.status == ExportStatus::Pending).count(),
+            "envelopes": self.envelopes.len(),
+        })
+        .to_string();
+        let sel = self
+            .selected_memory
+            .as_ref()
+            .and_then(|m| serde_json::to_string_pretty(m).ok())
+            .unwrap_or_default();
+        self.chat.build_preprompt(
+            "SanctuaryCraft",
+            &skills::combined_skills_prompt(),
+            &live,
+            &sel,
+        )
+    }
+
+    pub fn show_left_sidebar(&mut self, ui: &mut Ui) {
+        let pal = Palette::for_skin(self.skin);
+        ui.heading(RichText::new("SanctuaryCraft").color(pal.accent));
+        ui.label(RichText::new("Memory & Egress Vault").color(pal.text_muted));
+        ui.separator();
+        let pending = self
             .exports
             .iter()
             .filter(|e| e.status == ExportStatus::Pending)
             .count();
+        for (tab, label) in ActiveTab::ALL {
+            let text = if tab == ActiveTab::EgressQueue && pending > 0 {
+                format!("{label} ({pending})")
+            } else {
+                label.to_string()
+            };
+            ui.selectable_value(&mut self.active_tab, tab, text);
+        }
+        ui.separator();
+        ui.label(
+            RichText::new("Quick Actions")
+                .strong()
+                .color(pal.text_muted),
+        );
+        if ui.button("Seed Demo").clicked() {
+            self.seed_demo();
+        }
+        if ui.button("Atomic Snapshot").clicked() {
+            self.export_atomic_snapshot();
+        }
+    }
 
-        ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut self.active_tab, ActiveTab::Vault, "Sanctuary Vault");
+    pub fn show_right_sidebar(&mut self, ui: &mut Ui) {
+        let pal = Palette::for_skin(self.skin);
+        self.chat.poll();
+
+        ui.horizontal(|ui| {
             ui.selectable_value(
-                &mut self.active_tab,
-                ActiveTab::EgressQueue,
-                format!("Egress Diff Queue ({pending_count} pending)"),
+                &mut self.right_tab,
+                RightPaneTab::AiChat,
+                "AI Chat (Ctrl+J)",
             );
-            ui.selectable_value(
-                &mut self.active_tab,
-                ActiveTab::Envelopes,
-                format!("Handoff Envelopes ({})", self.envelopes.len()),
-            );
-            ui.selectable_value(
-                &mut self.active_tab,
-                ActiveTab::Mutations,
-                "Mutation Ledger",
-            );
-            ui.separator();
-            if ui.button("Refresh").clicked() {
-                self.refresh();
-            }
-            if ui.button("Seed Demo").clicked() {
-                self.seed_demo();
-            }
-            ui.separator();
-            ui.label(
-                RichText::new(format!("Zoom: {}%", (self.zoom * 100.0).round() as i32))
-                    .color(pal.text_muted),
-            );
+            ui.selectable_value(&mut self.right_tab, RightPaneTab::Metadata, "Metadata");
         });
         ui.separator();
+
+        match self.right_tab {
+            RightPaneTab::AiChat => {
+                if !self
+                    .chat
+                    .settings
+                    .provider
+                    .is_local(&self.chat.settings.endpoint)
+                {
+                    ui.label(
+                        RichText::new(format!("Cloud provider: {}", self.chat.settings.endpoint))
+                            .strong()
+                            .color(pal.warn),
+                    );
+                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} / {}",
+                            self.chat.settings.provider.label(),
+                            self.chat.settings.model
+                        ))
+                        .color(pal.accent),
+                    );
+                    if ui.small_button("View Prompt").clicked() {
+                        self.chat.show_prompt_modal = !self.chat.show_prompt_modal;
+                    }
+                    if ui.small_button("Clear").clicked() {
+                        self.chat.messages.clear();
+                    }
+                });
+                if self.chat.show_prompt_modal {
+                    ui.group(|ui| {
+                        ScrollArea::vertical().max_height(120.0).show(ui, |ui| {
+                            ui.code(self.current_preprompt());
+                        });
+                    });
+                }
+                ui.separator();
+                ScrollArea::vertical()
+                    .id_salt("sanc_chat_scroll")
+                    .max_height(360.0)
+                    .show(ui, |ui| {
+                        if self.chat.messages.is_empty() {
+                            ui.label(
+                                RichText::new("Ask about privacy tiers, taint inheritance, or pending egress diffs.")
+                                    .color(pal.text_muted),
+                            );
+                        }
+                        for msg in &self.chat.messages {
+                            let color = if msg.is_error {
+                                pal.danger
+                            } else if msg.role == "user" {
+                                pal.accent
+                            } else {
+                                pal.text_primary
+                            };
+                            ui.label(RichText::new(format!("{}:", msg.role)).strong().color(color));
+                            ui.label(RichText::new(&msg.content).color(color));
+                            ui.add_space(4.0);
+                        }
+                        if self.chat.busy {
+                            ui.label(RichText::new("Querying LLM...").color(pal.warn));
+                        }
+                    });
+                ui.separator();
+                ui.text_edit_multiline(&mut self.chat.draft);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(!self.chat.busy, egui::Button::new("Send"))
+                        .clicked()
+                    {
+                        let pre = self.current_preprompt();
+                        self.chat.send(pre);
+                    }
+                    if ui.button("LLM Settings").clicked() {
+                        self.active_tab = ActiveTab::LlmSettings;
+                    }
+                });
+            }
+            RightPaneTab::Metadata => {
+                if let Some(ref m) = self.selected_memory {
+                    ui.label(
+                        RichText::new("Memory Provenance")
+                            .strong()
+                            .color(pal.accent),
+                    );
+                    ui.label(format!("ID: {}", m.memory_id));
+                    ui.label(format!("Tier: {}", m.tier.as_str()));
+                    ui.label(format!("Scope: {}", m.scope_path));
+                    ui.label(format!("Trust: {}", m.trust_tier.as_str()));
+                    ui.label(format!("Actor: {}", m.source_actor));
+                    ui.label(format!("Confidence: {:.2}", m.confidence));
+                    ui.label(
+                        RichText::new(format!("BLAKE3: {}", m.blake3_hash)).color(pal.text_muted),
+                    );
+                    ui.separator();
+                    ui.code(&m.content);
+                } else {
+                    ui.label(
+                        RichText::new("Click a memory in the Vault to inspect provenance.")
+                            .color(pal.text_muted),
+                    );
+                }
+            }
+        }
+    }
+
+    pub fn show(&mut self, ui: &mut Ui) {
+        let pal = Palette::for_skin(self.skin);
+
+        if self.show_tab_bar {
+            ui.horizontal_wrapped(|ui| {
+                for (tab, label) in ActiveTab::ALL {
+                    ui.selectable_value(&mut self.active_tab, tab, label);
+                }
+                ui.separator();
+                if ui.button(format!("Skin: {}", self.skin.label())).clicked() {
+                    self.cycle_skin();
+                }
+                let mode_btn = if self.skin.is_light() {
+                    "Dark"
+                } else {
+                    "Light"
+                };
+                if ui.button(mode_btn).clicked() {
+                    self.toggle_light_dark();
+                }
+                if ui.button("Refresh").clicked() {
+                    self.refresh();
+                }
+            });
+            ui.separator();
+        }
 
         match self.active_tab {
             ActiveTab::Vault => self.show_vault(ui, pal),
             ActiveTab::EgressQueue => self.show_egress(ui, pal),
             ActiveTab::Envelopes => self.show_envelopes(ui, pal),
             ActiveTab::Mutations => self.show_mutations(ui, pal),
+            ActiveTab::LlmSettings => self.show_llm_settings(ui, pal),
         }
 
         ui.separator();
@@ -197,7 +388,65 @@ impl SanctuaryCraftView {
             ui.label(RichText::new(&self.status_line).color(pal.text_muted));
             ui.separator();
             ui.label(RichText::new(format!("Vault: {}", self.db_label)).color(pal.text_muted));
+            ui.separator();
+            ui.label(
+                RichText::new(format!("Zoom: {}%", (self.zoom * 100.0).round() as i32))
+                    .color(pal.text_muted),
+            );
         });
+    }
+
+    fn show_llm_settings(&mut self, ui: &mut Ui, pal: Palette) {
+        ui.heading("LLM Provider & In-App Chat Settings");
+        ui.label(
+            RichText::new("Local Ollama is default. API keys stay in environment variables.")
+                .color(pal.text_muted),
+        );
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label("Provider:");
+            ui.selectable_value(
+                &mut self.chat.settings.provider,
+                LlmProvider::Ollama,
+                "Ollama (Local)",
+            );
+            ui.selectable_value(
+                &mut self.chat.settings.provider,
+                LlmProvider::OpenAiCompatible,
+                "OpenAI-Compatible",
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.label("Endpoint URL:");
+            ui.text_edit_singleline(&mut self.chat.settings.endpoint);
+        });
+        ui.horizontal(|ui| {
+            ui.label("Model:");
+            ui.text_edit_singleline(&mut self.chat.settings.model);
+        });
+        ui.horizontal(|ui| {
+            ui.label("Temperature:");
+            ui.add(egui::Slider::new(
+                &mut self.chat.settings.temperature,
+                0.0..=1.5,
+            ));
+        });
+        ui.horizontal(|ui| {
+            ui.label("Context (num_ctx):");
+            ui.add(egui::DragValue::new(&mut self.chat.settings.num_ctx).range(2048..=131072));
+        });
+        ui.horizontal(|ui| {
+            ui.label("API Key Env Var:");
+            ui.text_edit_singleline(&mut self.chat.settings.api_key_env);
+        });
+        ui.label("Extra User Instructions:");
+        ui.text_edit_multiline(&mut self.chat.settings.extra_instructions);
+        if ui.button("Save LLM Settings").clicked() {
+            match self.chat.settings.save("SanctuaryCraft") {
+                Ok(()) => self.status_line = "Saved LLM settings".to_string(),
+                Err(e) => self.status_line = format!("Save failed: {e}"),
+            }
+        }
     }
 
     fn show_vault(&mut self, ui: &mut Ui, pal: Palette) {
@@ -257,11 +506,20 @@ impl SanctuaryCraftView {
                                 .strong()
                                 .color(tier_color),
                         );
-                        ui.label(
-                            RichText::new(&m.scope_path)
-                                .strong()
-                                .color(pal.text_primary),
-                        );
+                        if ui
+                            .selectable_label(
+                                self.selected_memory
+                                    .as_ref()
+                                    .is_some_and(|s| s.memory_id == m.memory_id),
+                                RichText::new(&m.scope_path)
+                                    .strong()
+                                    .color(pal.text_primary),
+                            )
+                            .clicked()
+                        {
+                            self.selected_memory = Some(m.clone());
+                            self.right_tab = RightPaneTab::Metadata;
+                        }
                         let trust_color = if m.trust_tier.is_tainted() {
                             pal.warn
                         } else {
@@ -395,16 +653,20 @@ mod tests {
     }
 
     #[test]
-    fn light_and_dark_palettes_maintain_high_contrast() {
-        let light = Palette::for_theme(false);
-        let dark = Palette::for_theme(true);
+    fn all_nine_trade_dress_skins_maintain_high_contrast() {
+        let light = Palette::for_skin(SkinId::DaylightStudio);
         let lsum = u16::from(light.text_primary.r())
             + u16::from(light.text_primary.g())
             + u16::from(light.text_primary.b());
-        let dsum = u16::from(dark.text_primary.r())
-            + u16::from(dark.text_primary.g())
-            + u16::from(dark.text_primary.b());
         assert!(lsum < 150);
-        assert!(dsum > 600);
+        for skin in SkinId::ALL {
+            if !skin.is_light() {
+                let p = Palette::for_skin(skin);
+                let sum = u16::from(p.text_primary.r())
+                    + u16::from(p.text_primary.g())
+                    + u16::from(p.text_primary.b());
+                assert!(sum > 600);
+            }
+        }
     }
 }
