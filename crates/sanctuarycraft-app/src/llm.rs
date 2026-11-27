@@ -34,6 +34,51 @@ impl LlmProvider {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatPersonality {
+    #[default]
+    DiplomaticCourier,
+    TokyoNekomimiArchitect,
+    ViennaCustomsInspector,
+    ConcisePeer,
+}
+
+impl ChatPersonality {
+    pub const ALL: [Self; 4] = [
+        Self::DiplomaticCourier,
+        Self::TokyoNekomimiArchitect,
+        Self::ViennaCustomsInspector,
+        Self::ConcisePeer,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::DiplomaticCourier => "Diplomatic Courier",
+            Self::TokyoNekomimiArchitect => "Tokyo Nekomimi Gal",
+            Self::ViennaCustomsInspector => "Vienna Customs Hawk",
+            Self::ConcisePeer => "Concise Peer",
+        }
+    }
+
+    pub fn prompt_directive(self) -> &'static str {
+        match self {
+            Self::DiplomaticCourier => {
+                "Persona: Calm, precise Viennese Diplomatic Courier. Summarize passports, transit stamps, and council minutes clearly."
+            }
+            Self::TokyoNekomimiArchitect => {
+                "Persona: Bright, technically sharp Tokyo CraftApp nekomimi engineer gal hosting the Diplomatic Teahouse. Keep answers playful yet grounded in real data and red lines."
+            }
+            Self::ViennaCustomsInspector => {
+                "Persona: Strict, zero-trust Vienna Customs security inspector. Prioritize prompt-injection flags, red line enforcement, and taint quarantine analysis."
+            }
+            Self::ConcisePeer => {
+                "Persona: Ultra-terse senior engineering peer. Bullet points only, zero fluff."
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LlmSettings {
     pub provider: LlmProvider,
@@ -43,6 +88,8 @@ pub struct LlmSettings {
     pub num_ctx: u32,
     pub api_key_env: String,
     pub extra_instructions: String,
+    #[serde(default)]
+    pub personality: ChatPersonality,
 }
 
 impl Default for LlmSettings {
@@ -55,6 +102,7 @@ impl Default for LlmSettings {
             num_ctx: 16384,
             api_key_env: "OPENAI_API_KEY".to_string(),
             extra_instructions: String::new(),
+            personality: ChatPersonality::default(),
         }
     }
 }
@@ -99,6 +147,7 @@ pub struct ChatMessage {
 
 pub struct ChatSession {
     pub settings: LlmSettings,
+    pub available_models: Vec<String>,
     pub messages: Vec<ChatMessage>,
     pub draft: String,
     pub show_prompt_modal: bool,
@@ -109,8 +158,11 @@ pub struct ChatSession {
 
 impl ChatSession {
     pub fn new(app_folder: &str) -> Self {
+        let settings = LlmSettings::load(app_folder);
+        let available_models = default_models_for_provider(settings.provider, &settings.model);
         Self {
-            settings: LlmSettings::load(app_folder),
+            settings,
+            available_models,
             messages: Vec::new(),
             draft: String::new(),
             show_prompt_modal: false,
@@ -118,6 +170,22 @@ impl ChatSession {
             pending_rx: None,
             busy: false,
         }
+    }
+
+    pub fn refresh_models(&mut self) -> Result<usize, String> {
+        let fetched = fetch_provider_models(&self.settings)?;
+        if fetched.is_empty() {
+            self.available_models =
+                default_models_for_provider(self.settings.provider, &self.settings.model);
+            return Err("Endpoint returned 0 models; kept preset list.".to_string());
+        }
+        self.available_models = fetched;
+        if !self.available_models.contains(&self.settings.model)
+            && let Some(first) = self.available_models.first()
+        {
+            self.settings.model = first.clone();
+        }
+        Ok(self.available_models.len())
     }
 
     pub fn build_preprompt(
@@ -128,7 +196,8 @@ impl ChatSession {
         selection: &str,
     ) -> String {
         let mut out = format!(
-            "You are the embedded assistant for {app_name}. Answer strictly from the provided skills, live status, and selection. Say when you do not know. Never invent tool names or numbers.\n\n## Bundled Skills\n{skills}\n\n## Live Status\n{live_status}\n"
+            "You are the embedded assistant for {app_name}. Answer strictly from the provided skills, live status, and selection. Say when you do not know. Never invent tool names or numbers.\n\n## Active Personality\n{}\n\n## Bundled Skills\n{skills}\n\n## Live Status\n{live_status}\n",
+            self.settings.personality.prompt_directive()
         );
         if !selection.is_empty() {
             out.push_str("\n## Selected Item\n");
@@ -141,6 +210,56 @@ impl ChatSession {
             out.push('\n');
         }
         out
+    }
+
+    pub fn export_markdown(&self, app_name: &str) -> String {
+        let mut out = format!(
+            "# {app_name} AI Chat Transcript\n\n- **Personality:** {}\n- **Model:** {} ({})\n- **Messages:** {}\n\n---\n\n",
+            self.settings.personality.label(),
+            self.settings.model,
+            self.settings.provider.label(),
+            self.messages.len()
+        );
+        for msg in &self.messages {
+            let heading = if msg.is_error {
+                "ERROR"
+            } else if msg.role == "user" {
+                "User"
+            } else {
+                "Assistant"
+            };
+            out.push_str(&format!("### {heading}\n\n{}\n\n", msg.content));
+        }
+        out
+    }
+
+    pub fn export_to_file(&self, app_folder: &str, app_name: &str) -> Result<PathBuf, String> {
+        let ts = chrono::Utc::now().format("%Y%m%d_%H%M%S");
+        let dir = if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            PathBuf::from(local).join(app_folder).join("chats")
+        } else {
+            PathBuf::from("chats")
+        };
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let path = dir.join(format!("chat_{ts}.md"));
+        std::fs::write(&path, self.export_markdown(app_name)).map_err(|e| e.to_string())?;
+        Ok(path)
+    }
+
+    pub fn retry_last(&mut self, preprompt: String) {
+        if self.busy {
+            return;
+        }
+        if let Some(last_user) = self
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == "user" && !m.is_error)
+            .map(|m| m.content.clone())
+        {
+            self.draft = last_user;
+            self.send(preprompt);
+        }
     }
 
     pub fn send(&mut self, preprompt: String) {
@@ -203,6 +322,80 @@ impl ChatSession {
             }
         }
     }
+}
+
+pub fn default_models_for_provider(provider: LlmProvider, current: &str) -> Vec<String> {
+    let mut list: Vec<String> = match provider {
+        LlmProvider::Ollama => vec![
+            "qwen3.8:27b".to_string(),
+            "qwen2.5:14b".to_string(),
+            "qwen2.5-coder:14b".to_string(),
+            "llama3.3:70b".to_string(),
+            "mistral-nemo:12b".to_string(),
+            "deepseek-r1:14b".to_string(),
+            "gemma3:12b".to_string(),
+        ],
+        LlmProvider::OpenAiCompatible => vec![
+            "gpt-4.1-mini".to_string(),
+            "gpt-4.1".to_string(),
+            "claude-sonnet-4-5".to_string(),
+            "gemini-2.5-flash".to_string(),
+        ],
+    };
+    if !current.trim().is_empty() && !list.iter().any(|m| m == current.trim()) {
+        list.insert(0, current.trim().to_string());
+    }
+    list
+}
+
+fn fetch_provider_models(settings: &LlmSettings) -> Result<Vec<String>, String> {
+    let base = settings.endpoint.trim_end_matches('/');
+    let url = match settings.provider {
+        LlmProvider::Ollama => format!("{base}/api/tags"),
+        LlmProvider::OpenAiCompatible => format!("{base}/v1/models"),
+    };
+    let mut cmd = Command::new("curl.exe");
+    cmd.args(["-sS", "--max-time", "3", &url]);
+    if matches!(settings.provider, LlmProvider::OpenAiCompatible)
+        && !settings.api_key_env.trim().is_empty()
+        && let Ok(key) = std::env::var(settings.api_key_env.trim())
+        && !key.trim().is_empty()
+    {
+        cmd.args(["-H", &format!("Authorization: Bearer {}", key.trim())]);
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("failed to invoke curl.exe: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("model refresh failed: {}", stderr.trim()));
+    }
+    let val: Value =
+        serde_json::from_slice(&out.stdout).map_err(|e| format!("invalid JSON from {url}: {e}"))?;
+    let mut models = Vec::new();
+    match settings.provider {
+        LlmProvider::Ollama => {
+            if let Some(arr) = val.get("models").and_then(Value::as_array) {
+                for item in arr {
+                    if let Some(name) = item.get("name").and_then(Value::as_str) {
+                        models.push(name.to_string());
+                    }
+                }
+            }
+        }
+        LlmProvider::OpenAiCompatible => {
+            if let Some(arr) = val.get("data").and_then(Value::as_array) {
+                for item in arr {
+                    if let Some(id) = item.get("id").and_then(Value::as_str) {
+                        models.push(id.to_string());
+                    }
+                }
+            }
+        }
+    }
+    models.sort();
+    models.dedup();
+    Ok(models)
 }
 
 fn invoke_llm(

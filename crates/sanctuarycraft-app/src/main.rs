@@ -32,9 +32,13 @@ impl eframe::App for SanctuaryCraftApp {
                 i.key_pressed(egui::Key::F1),
             )
         });
-        if scroll_delta.abs() > f32::EPSILON {
-            let step = if scroll_delta > 0.0 { 0.1 } else { -0.1 };
-            self.view.zoom = (self.view.zoom + step).clamp(0.7, 2.2);
+        if scroll_delta.abs() > 0.1 {
+            let step = if scroll_delta > 0.0 {
+                1.1_f32
+            } else {
+                1.0 / 1.1_f32
+            };
+            self.view.zoom = (self.view.zoom * step).clamp(0.75, 2.0);
         }
         if ctrl_k {
             self.help.show_palette = !self.help.show_palette;
@@ -50,7 +54,7 @@ impl eframe::App for SanctuaryCraftApp {
             self.help.show_shortcuts = !self.help.show_shortcuts;
         }
 
-        ctx.set_pixels_per_point(self.view.zoom);
+        ctx.set_zoom_factor(self.view.zoom);
         Palette::apply_visuals(&ctx, self.view.skin);
         let pal = Palette::for_skin(self.view.skin);
 
@@ -106,6 +110,7 @@ impl eframe::App for SanctuaryCraftApp {
                                 .clicked()
                             {
                                 self.view.skin = skin;
+                                self.view.backdrop = skin.recommended_backdrop();
                                 if !skin.is_light() {
                                     self.view.last_dark_skin = skin;
                                 }
@@ -201,7 +206,8 @@ impl eframe::App for SanctuaryCraftApp {
         if self.view.show_left_sidebar {
             egui::Panel::left("left_sidebar")
                 .resizable(true)
-                .default_size(195.0)
+                .default_size(210.0)
+                .size_range(160.0..=380.0)
                 .show(ui, |ui| {
                     self.view.show_left_sidebar(ui);
                 });
@@ -209,13 +215,22 @@ impl eframe::App for SanctuaryCraftApp {
         if self.view.show_right_sidebar {
             egui::Panel::right("right_sidebar")
                 .resizable(true)
-                .default_size(310.0)
+                .default_size(340.0)
+                .size_range(240.0..=640.0)
                 .show(ui, |ui| {
                     self.view.show_right_sidebar(ui);
                 });
         }
 
         egui::CentralPanel::default().show(ui, |ui| {
+            let time_sec = ctx.input(|i| i.time as f32);
+            sanctuarycraft_app::skins::paint_backdrop(
+                ui.painter(),
+                ui.max_rect(),
+                pal,
+                self.view.backdrop,
+                time_sec,
+            );
             self.view.show(ui);
         });
 

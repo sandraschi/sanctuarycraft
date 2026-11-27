@@ -16,8 +16,8 @@ use sanctuarycraft_core::model::{
 use sanctuarycraft_core::skills;
 use sanctuarycraft_core::store::SanctuaryStore;
 
-use crate::llm::{ChatSession, LlmProvider};
-use crate::skins::{Palette, SkinId};
+use crate::llm::{ChatPersonality, ChatSession, LlmProvider, default_models_for_provider};
+use crate::skins::{BackdropStyle, Palette, SkinId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveTab {
@@ -51,6 +51,7 @@ pub struct SanctuaryCraftView {
     pub active_tab: ActiveTab,
     pub right_tab: RightPaneTab,
     pub skin: SkinId,
+    pub backdrop: BackdropStyle,
     pub last_dark_skin: SkinId,
     pub show_left_sidebar: bool,
     pub show_right_sidebar: bool,
@@ -91,6 +92,7 @@ impl SanctuaryCraftView {
             active_tab: ActiveTab::Vault,
             right_tab: RightPaneTab::AiChat,
             skin: SkinId::BattleConsole,
+            backdrop: SkinId::BattleConsole.recommended_backdrop(),
             last_dark_skin: SkinId::BattleConsole,
             show_left_sidebar: true,
             show_right_sidebar: true,
@@ -278,10 +280,38 @@ impl SanctuaryCraftView {
                         });
                     });
                 }
+                ui.horizontal_wrapped(|ui| {
+                    egui::ComboBox::from_id_salt("sanc_chat_personality")
+                        .selected_text(self.chat.settings.personality.label())
+                        .width(148.0)
+                        .show_ui(ui, |ui| {
+                            for persona in ChatPersonality::ALL {
+                                ui.selectable_value(
+                                    &mut self.chat.settings.personality,
+                                    persona,
+                                    persona.label(),
+                                );
+                            }
+                        });
+                    if ui.small_button("Export .md").clicked() {
+                        match self.chat.export_to_file("SanctuaryCraft", "SanctuaryCraft") {
+                            Ok(p) => self.status_line = format!("Exported chat: {}", p.display()),
+                            Err(e) => self.status_line = format!("Export failed: {e}"),
+                        }
+                    }
+                    if ui.small_button("Copy MD").clicked() {
+                        ui.ctx()
+                            .copy_text(self.chat.export_markdown("SanctuaryCraft"));
+                        self.status_line = "Copied chat Markdown to clipboard".to_string();
+                    }
+                });
                 ui.separator();
+                let mut copy_msg: Option<String> = None;
+                let scroll_h = (ui.available_height() - 150.0).max(160.0);
                 ScrollArea::vertical()
                     .id_salt("sanc_chat_scroll")
-                    .max_height(360.0)
+                    .max_height(scroll_h)
+                    .stick_to_bottom(true)
                     .show(ui, |ui| {
                         if self.chat.messages.is_empty() {
                             ui.label(
@@ -297,23 +327,60 @@ impl SanctuaryCraftView {
                             } else {
                                 pal.text_primary
                             };
-                            ui.label(RichText::new(format!("{}:", msg.role)).strong().color(color));
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!("{}:", msg.role))
+                                        .strong()
+                                        .color(color),
+                                );
+                                if msg.role == "assistant"
+                                    && !msg.is_error
+                                    && ui.small_button("Copy").clicked()
+                                {
+                                    copy_msg = Some(msg.content.clone());
+                                }
+                            });
                             ui.label(RichText::new(&msg.content).color(color));
                             ui.add_space(4.0);
                         }
                         if self.chat.busy {
-                            ui.label(RichText::new("Querying LLM...").color(pal.warn));
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(RichText::new("Querying LLM...").color(pal.warn));
+                            });
                         }
                     });
+                if let Some(txt) = copy_msg {
+                    ui.ctx().copy_text(txt);
+                }
                 ui.separator();
-                ui.text_edit_multiline(&mut self.chat.draft);
+                let resp = ui.add(
+                    egui::TextEdit::multiline(&mut self.chat.draft)
+                        .desired_rows(3)
+                        .hint_text("Ask SanctuaryCraft (Ctrl+Enter to send)..."),
+                );
+                let ctrl_enter = resp.has_focus()
+                    && ui
+                        .ctx()
+                        .input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Enter));
                 ui.horizontal(|ui| {
+                    let can_send = !self.chat.busy && !self.chat.draft.trim().is_empty();
                     if ui
-                        .add_enabled(!self.chat.busy, egui::Button::new("Send"))
+                        .add_enabled(can_send, egui::Button::new("Send"))
                         .clicked()
+                        || (ctrl_enter && can_send)
                     {
                         let pre = self.current_preprompt();
                         self.chat.send(pre);
+                    }
+                    let can_retry =
+                        !self.chat.busy && self.chat.messages.iter().any(|m| m.role == "user");
+                    if ui
+                        .add_enabled(can_retry, egui::Button::new("Retry"))
+                        .clicked()
+                    {
+                        let pre = self.current_preprompt();
+                        self.chat.retry_last(pre);
                     }
                     if ui.button("LLM Settings").clicked() {
                         self.active_tab = ActiveTab::LlmSettings;
@@ -397,56 +464,136 @@ impl SanctuaryCraftView {
     }
 
     fn show_llm_settings(&mut self, ui: &mut Ui, pal: Palette) {
-        ui.heading("LLM Provider & In-App Chat Settings");
-        ui.label(
-            RichText::new("Local Ollama is default. API keys stay in environment variables.")
-                .color(pal.text_muted),
-        );
-        ui.separator();
-        ui.horizontal(|ui| {
-            ui.label("Provider:");
-            ui.selectable_value(
-                &mut self.chat.settings.provider,
-                LlmProvider::Ollama,
-                "Ollama (Local)",
+        ScrollArea::vertical().show(ui, |ui| {
+            ui.heading("Appearance, Trade Dress & AI Chat Settings");
+            ui.separator();
+            ui.label(RichText::new("Studio Skin (9 DJCraft Presets)").strong());
+            ui.horizontal_wrapped(|ui| {
+                for skin in SkinId::ALL {
+                    if ui
+                        .selectable_label(self.skin == skin, skin.label())
+                        .clicked()
+                    {
+                        self.skin = skin;
+                        self.backdrop = skin.recommended_backdrop();
+                        if !skin.is_light() {
+                            self.last_dark_skin = skin;
+                        }
+                    }
+                }
+            });
+            ui.add_space(4.0);
+            ui.label(RichText::new("Backdrop Pattern (7 Procedural Patterns)").strong());
+            ui.horizontal_wrapped(|ui| {
+                for bg in BackdropStyle::ALL {
+                    if ui
+                        .selectable_label(self.backdrop == bg, bg.label())
+                        .clicked()
+                    {
+                        self.backdrop = bg;
+                    }
+                }
+            });
+            ui.separator();
+            ui.label(RichText::new("AI Chat Personality").strong());
+            ui.horizontal_wrapped(|ui| {
+                for persona in ChatPersonality::ALL {
+                    if ui
+                        .selectable_label(
+                            self.chat.settings.personality == persona,
+                            persona.label(),
+                        )
+                        .clicked()
+                    {
+                        self.chat.settings.personality = persona;
+                    }
+                }
+            });
+            ui.label(
+                RichText::new(self.chat.settings.personality.prompt_directive())
+                    .color(pal.text_muted),
             );
-            ui.selectable_value(
-                &mut self.chat.settings.provider,
-                LlmProvider::OpenAiCompatible,
-                "OpenAI-Compatible",
+            ui.separator();
+            ui.label(
+                RichText::new("Local Ollama is default. API keys stay in environment variables.")
+                    .color(pal.text_muted),
             );
-        });
-        ui.horizontal(|ui| {
-            ui.label("Endpoint URL:");
-            ui.text_edit_singleline(&mut self.chat.settings.endpoint);
-        });
-        ui.horizontal(|ui| {
-            ui.label("Model:");
-            ui.text_edit_singleline(&mut self.chat.settings.model);
-        });
-        ui.horizontal(|ui| {
-            ui.label("Temperature:");
-            ui.add(egui::Slider::new(
-                &mut self.chat.settings.temperature,
-                0.0..=1.5,
-            ));
-        });
-        ui.horizontal(|ui| {
-            ui.label("Context (num_ctx):");
-            ui.add(egui::DragValue::new(&mut self.chat.settings.num_ctx).range(2048..=131072));
-        });
-        ui.horizontal(|ui| {
-            ui.label("API Key Env Var:");
-            ui.text_edit_singleline(&mut self.chat.settings.api_key_env);
-        });
-        ui.label("Extra User Instructions:");
-        ui.text_edit_multiline(&mut self.chat.settings.extra_instructions);
-        if ui.button("Save LLM Settings").clicked() {
-            match self.chat.settings.save("SanctuaryCraft") {
-                Ok(()) => self.status_line = "Saved LLM settings".to_string(),
-                Err(e) => self.status_line = format!("Save failed: {e}"),
+            ui.horizontal(|ui| {
+                ui.label("Provider:");
+                if ui
+                    .selectable_value(
+                        &mut self.chat.settings.provider,
+                        LlmProvider::Ollama,
+                        "Ollama (Local)",
+                    )
+                    .clicked()
+                {
+                    self.chat.available_models =
+                        default_models_for_provider(LlmProvider::Ollama, &self.chat.settings.model);
+                }
+                if ui
+                    .selectable_value(
+                        &mut self.chat.settings.provider,
+                        LlmProvider::OpenAiCompatible,
+                        "OpenAI-Compatible",
+                    )
+                    .clicked()
+                {
+                    self.chat.available_models = default_models_for_provider(
+                        LlmProvider::OpenAiCompatible,
+                        &self.chat.settings.model,
+                    );
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Endpoint URL:");
+                ui.text_edit_singleline(&mut self.chat.settings.endpoint);
+            });
+            ui.horizontal(|ui| {
+                ui.label("Model Selector:");
+                egui::ComboBox::from_id_salt("sanc_model_selector")
+                    .selected_text(&self.chat.settings.model)
+                    .width(240.0)
+                    .show_ui(ui, |ui| {
+                        for m in &self.chat.available_models {
+                            ui.selectable_value(&mut self.chat.settings.model, m.clone(), m);
+                        }
+                    });
+                if ui.button("Refresh Models").clicked() {
+                    match self.chat.refresh_models() {
+                        Ok(n) => self.status_line = format!("Loaded {n} models"),
+                        Err(e) => self.status_line = e,
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Custom Model Override:");
+                ui.text_edit_singleline(&mut self.chat.settings.model);
+            });
+            ui.horizontal(|ui| {
+                ui.label("Temperature:");
+                ui.add(egui::Slider::new(
+                    &mut self.chat.settings.temperature,
+                    0.0..=1.5,
+                ));
+            });
+            ui.horizontal(|ui| {
+                ui.label("Context (num_ctx):");
+                ui.add(egui::DragValue::new(&mut self.chat.settings.num_ctx).range(2048..=131072));
+            });
+            ui.horizontal(|ui| {
+                ui.label("API Key Env Var:");
+                ui.text_edit_singleline(&mut self.chat.settings.api_key_env);
+            });
+            ui.label("Extra User Instructions:");
+            ui.text_edit_multiline(&mut self.chat.settings.extra_instructions);
+            if ui.button("Save LLM Settings").clicked() {
+                match self.chat.settings.save("SanctuaryCraft") {
+                    Ok(()) => self.status_line = "Saved LLM settings".to_string(),
+                    Err(e) => self.status_line = format!("Save failed: {e}"),
+                }
             }
-        }
+        });
     }
 
     fn show_vault(&mut self, ui: &mut Ui, pal: Palette) {
